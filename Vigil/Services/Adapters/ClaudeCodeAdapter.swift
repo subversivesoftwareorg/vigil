@@ -214,20 +214,33 @@ struct ClaudeCodeAdapter: AIToolAdapter {
 
     // MARK: - Session Parsing
 
+    /// Session files are append-only, so each scan parses only the lines
+    /// written since the previous one.
+    static let sessionReader = IncrementalJSONLReader<AISessionLog>()
+
     func parseSessions(projectFilter: String?) -> [AISessionLog] {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
-        let projectsPath = home + "/.claude/projects"
-        let fm = FileManager.default
-        guard fm.fileExists(atPath: projectsPath) else { return [] }
+        return Self.parseSessions(in: home + "/.claude/projects", projectFilter: projectFilter,
+                                  reader: Self.sessionReader)
+    }
 
-        var sessions: [AISessionLog] = []
+    static func parseSessions(in projectsPath: String, projectFilter: String?,
+                              reader: IncrementalJSONLReader<AISessionLog>) -> [AISessionLog] {
+        let fm = FileManager.default
+
+        // Only a scan that visits every project can tell which files are gone.
+        let pruneDeleted = projectFilter == nil
 
         guard let projectDirs = try? fm.contentsOfDirectory(atPath: projectsPath) else {
+            if pruneDeleted { reader.retainOnly([]) }
             return []
         }
 
+        var sessions: [AISessionLog] = []
+        var visited: Set<String> = []
+
         for dirName in projectDirs {
-            let projectPath = Self.decodeDirName(dirName)
+            let projectPath = decodeDirName(dirName)
             if let filter = projectFilter {
                 guard projectPath.localizedCaseInsensitiveContains(filter) else { continue }
             }
@@ -238,13 +251,15 @@ struct ClaudeCodeAdapter: AIToolAdapter {
             for file in files where file.hasSuffix(".jsonl") {
                 let sessionID = String(file.dropLast(6))
                 let filePath = dirPath + "/" + file
-                if let session = Self.parseSession(filePath: filePath, sessionID: sessionID,
-                                                   projectPath: projectPath) {
+                visited.insert(filePath)
+                if let session = parseSession(filePath: filePath, sessionID: sessionID,
+                                              projectPath: projectPath, reader: reader) {
                     sessions.append(session)
                 }
             }
         }
 
+        if pruneDeleted { reader.retainOnly(visited) }
         return sessions
     }
 
@@ -295,54 +310,51 @@ extension ClaudeCodeAdapter {
         return f
     }()
 
-    static func parseSession(filePath: String, sessionID: String,
-                             projectPath: String) -> AISessionLog? {
-        guard let data = FileManager.default.contents(atPath: filePath),
-              let content = String(data: data, encoding: .utf8) else {
+    /// Parses one session file. With the default fresh `reader` this is a full
+    /// parse; with a long-lived reader, only lines appended since that reader
+    /// last saw the file are parsed, and the result is the same.
+    static func parseSession(filePath: String, sessionID: String, projectPath: String,
+                             reader: IncrementalJSONLReader<AISessionLog> = IncrementalJSONLReader())
+        -> AISessionLog? {
+        let initial = AISessionLog(id: sessionID, projectPath: projectPath)
+        guard let session = reader.read(path: filePath, initial: initial, fold: foldLine),
+              session.totalTurns > 0 else {
             return nil
         }
+        return session
+    }
 
-        var session = AISessionLog(id: sessionID, projectPath: projectPath)
-        var earliestTimestamp: Date?
-        var latestTimestamp: Date?
+    /// Applies one JSONL line to the session. Lines that are not JSON objects
+    /// are skipped.
+    static func foldLine(_ session: inout AISessionLog, _ line: Data) {
+        guard let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else {
+            return
+        }
 
-        for line in content.split(separator: "\n", omittingEmptySubsequences: true) {
-            guard let lineData = line.data(using: .utf8),
-                  let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any] else {
-                continue
+        if let ts = parseTimestamp(obj["timestamp"]) {
+            if session.startedAt.map({ ts < $0 }) ?? true {
+                session.startedAt = ts
             }
-
-            if let ts = parseTimestamp(obj["timestamp"]) {
-                if earliestTimestamp == nil || ts < earliestTimestamp! {
-                    earliestTimestamp = ts
-                }
-                if latestTimestamp == nil || ts > latestTimestamp! {
-                    latestTimestamp = ts
-                }
-            }
-
-            guard let type = obj["type"] as? String else { continue }
-
-            if session.gitBranch == nil, let branch = obj["gitBranch"] as? String {
-                session.gitBranch = branch
-            }
-
-            switch type {
-            case "user":
-                session.humanTurns += 1
-            case "assistant":
-                session.assistantTurns += 1
-                parseAssistantEntry(obj, into: &session)
-            default:
-                break
+            if session.endedAt.map({ ts > $0 }) ?? true {
+                session.endedAt = ts
             }
         }
 
-        session.startedAt = earliestTimestamp
-        session.endedAt = latestTimestamp
+        guard let type = obj["type"] as? String else { return }
 
-        guard session.totalTurns > 0 else { return nil }
-        return session
+        if session.gitBranch == nil, let branch = obj["gitBranch"] as? String {
+            session.gitBranch = branch
+        }
+
+        switch type {
+        case "user":
+            session.humanTurns += 1
+        case "assistant":
+            session.assistantTurns += 1
+            parseAssistantEntry(obj, into: &session)
+        default:
+            break
+        }
     }
 
     private static func parseAssistantEntry(_ obj: [String: Any], into session: inout AISessionLog) {
