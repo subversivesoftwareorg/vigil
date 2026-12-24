@@ -26,26 +26,47 @@ final class IOBaseline {
     /// Score > 2.0 is unusual, > 3.0 is highly anomalous.
     /// Returns nil if we don't have enough samples for a baseline.
     func anomalyScore(for rate: ProcessIORate) -> IOAnomalyScore? {
-        guard let profile = profiles[rate.processName],
-              profile.sampleCount >= IOBaseline.minimumSamples else {
-            return nil
-        }
+        snapshot.anomalyScore(for: rate)
+    }
 
-        let readZ = profile.readStats.zScore(for: rate.readBytesPerSec)
-        let writeZ = profile.writeStats.zScore(for: rate.writeBytesPerSec)
-
-        return IOAnomalyScore(
-            processName: rate.processName,
-            readZScore: readZ,
-            writeZScore: writeZ,
-            sampleCount: profile.sampleCount,
-            baselineReadMean: profile.readStats.mean,
-            baselineWriteMean: profile.writeStats.mean
-        )
+    /// A copy of the current profiles that can be read off the main actor.
+    var snapshot: Snapshot {
+        Snapshot(profiles: profiles)
     }
 
     /// Minimum samples before we consider a baseline reliable.
-    static let minimumSamples = 10
+    nonisolated static let minimumSamples = 10
+}
+
+// MARK: - Snapshot
+
+extension IOBaseline {
+
+    /// An immutable copy of the baseline at one moment, so heuristics can
+    /// run off the main actor while recording continues on it.
+    struct Snapshot: Sendable {
+        let profiles: [String: ProcessIOProfile]
+
+        /// Same contract as `IOBaseline.anomalyScore(for:)`.
+        func anomalyScore(for rate: ProcessIORate) -> IOAnomalyScore? {
+            guard let profile = profiles[rate.processName],
+                  profile.sampleCount >= IOBaseline.minimumSamples else {
+                return nil
+            }
+
+            let readZ = profile.readStats.zScore(for: rate.readBytesPerSec)
+            let writeZ = profile.writeStats.zScore(for: rate.writeBytesPerSec)
+
+            return IOAnomalyScore(
+                processName: rate.processName,
+                readZScore: readZ,
+                writeZScore: writeZ,
+                sampleCount: profile.sampleCount,
+                baselineReadMean: profile.readStats.mean,
+                baselineWriteMean: profile.writeStats.mean
+            )
+        }
+    }
 }
 
 // MARK: - ProcessIOProfile

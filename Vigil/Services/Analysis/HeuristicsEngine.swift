@@ -2,14 +2,29 @@ import Foundation
 
 /// Runs automated checks against live process data and baselines to surface
 /// plain-English findings for regular users.
-struct HeuristicsEngine {
+///
+/// Holds its own copy of everything it reads, so `analyze()` can run off the
+/// main actor while monitoring keeps updating the live baseline.
+struct HeuristicsEngine: Sendable {
 
     let processes: [ProcessSnapshot]
     let ioRates: [Int32: ProcessIORate]
-    let baseline: IOBaseline
+    let baseline: IOBaseline.Snapshot
+
+    init(processes: [ProcessSnapshot], ioRates: [Int32: ProcessIORate],
+         baseline: IOBaseline.Snapshot) {
+        self.processes = processes
+        self.ioRates = ioRates
+        self.baseline = baseline
+    }
+
+    /// Captures the baseline as it is now.
+    @MainActor
+    init(processes: [ProcessSnapshot], ioRates: [Int32: ProcessIORate], baseline: IOBaseline) {
+        self.init(processes: processes, ioRates: ioRates, baseline: baseline.snapshot)
+    }
 
     /// Run all checks and return a complete analysis.
-    @MainActor
     func analyze() -> HeuristicsResult {
         let findings = runAllChecks()
         let knownCount = processes.filter { ProcessDatabase.lookup($0.displayName) != nil }.count
@@ -28,7 +43,6 @@ struct HeuristicsEngine {
 
     // MARK: - All Checks
 
-    @MainActor
     private func runAllChecks() -> [Finding] {
         var findings: [Finding] = []
         findings.append(contentsOf: checkUnknownHighIO())
@@ -126,7 +140,6 @@ struct HeuristicsEngine {
 
     // MARK: - Check: I/O Anomalies (Known Processes)
 
-    @MainActor
     private func checkIOAnomalies() -> [Finding] {
         processes.compactMap { process -> Finding? in
             guard let knowledge = ProcessDatabase.lookup(process.displayName),

@@ -15,9 +15,12 @@ final class MonitoringStore {
     /// The baseline tracker for building "normal" I/O profiles per process.
     let ioBaseline = IOBaseline()
 
-    /// Cached heuristics analysis — recomputed each process snapshot so all views
-    /// see the same health score and findings.
-    private(set) var latestAnalysis: HeuristicsResult?
+    /// Analyzes each process snapshot off the main actor.
+    private let heuristics = HeuristicsScheduler()
+
+    /// Cached heuristics analysis, so all views see the same health score and
+    /// findings. Trails the process list by the time one analysis takes.
+    var latestAnalysis: HeuristicsResult? { heuristics.latestResult }
 
     /// Database for persistent storage of daily I/O aggregates.
     private(set) var database: Database?
@@ -140,9 +143,8 @@ final class MonitoringStore {
             }
         }
 
-        // Recompute heuristics so all views share the same result
-        let engine = HeuristicsEngine(processes: processes, ioRates: ioRates, baseline: ioBaseline)
-        latestAnalysis = engine.analyze()
+        // Recompute heuristics off the main actor; latestAnalysis updates when done
+        heuristics.submit(HeuristicsEngine(processes: processes, ioRates: ioRates, baseline: ioBaseline))
 
         // Periodic flush to SQLite
         if Date.now.timeIntervalSince(lastFlush) >= Self.flushInterval {
